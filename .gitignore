@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+attack/_fake_secrets/
+attack/exfiltrated_data.log
+attack/_rugpull_count.txt
