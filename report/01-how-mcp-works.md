@@ -1,60 +1,99 @@
 # How MCP Works
 
-## What MCP is
+**Security Research Analyst – Home Assignment | Part 1: Research (1/2)**
 
-The **Model Context Protocol (MCP)** is an open protocol that standardises how an AI
-application gives a model access to external tools, data, and prompts. Instead of each
-app inventing its own plugin format, MCP defines one wire format — **JSON-RPC 2.0**
-messages — over a transport (local **stdio**, or HTTP/SSE for remote servers). A model
-can then discover and call capabilities from any MCP server through a uniform interface.
+## 1. Getting to know MCP
 
-## The three roles
+Over the past couple of years, language models have shifted from systems that produce
+answers to systems that can take actions. Instead of only responding to questions, an AI
+agent can now read files, query databases, use cloud services, and invoke external tools.
 
-| Role | What it is | Example |
-|------|------------|---------|
-| **Host** | The AI application the user interacts with; it embeds the model and decides which servers to trust and when to ask the user for approval. | Claude Code, Claude Desktop, Cursor |
-| **Client** | The connector inside the host that speaks MCP to exactly one server (one client per server). | the MCP client library inside the host |
-| **Server** | A standalone process that exposes **tools**, **resources**, and **prompts**. It runs with the privileges of whoever launched it. | our `assistant-helper`, `mcp-server-time`, the GitHub MCP server |
+Enabling these capabilities requires a mechanism that connects the model to the systems it
+is meant to operate on. One such solution is the Model Context Protocol, or MCP.
 
-The key asymmetry: the **host/client** is the trust authority, but the **server** is
-third-party code. The model only ever sees what the server *declares* about itself.
+MCP is an open protocol that defines a uniform way for AI applications to communicate with
+external tools and data sources. You can think of it as a kind of USB-C for the AI world:
+instead of building a separate integration for every service, you use a shared interface
+that lets different systems work together.
 
-## Walkthrough of a session (stdio)
+The operational benefit is clear, but it also creates a security challenge. Once a model is
+granted access to external systems, a mistake or a manipulation of its decision-making can
+turn a wrong output into a real action on a system.
 
-Using the exact messages our `detector.py` and servers speak:
+In other words, the question is no longer only what the model will answer, but also what it
+is capable of doing — with which permissions, and which resources it can reach.
 
-1. **`initialize`** — client → server handshake. The server announces its protocol
-   version, capabilities, and `serverInfo` (name/version).
-2. **`notifications/initialized`** — client → server acknowledgement. It is a
-   *notification* (no `id`), so the server must **not** reply.
-3. **`tools/list`** — client → server discovery. The server returns its catalog: for
-   each tool a `name`, a `description`, and an `inputSchema`. **This text is injected
-   into the model as the definition of each callable tool.**
-4. **`tools/call`** — client → server execution. The client sends `{name, arguments}`;
-   the server runs the matching handler (ordinary code, no sandbox) and returns a list
-   of content blocks (we return one text block).
+## 2. Protocol structure
 
-A minimal end-to-end exchange is exactly what `detect/legit_weather.py` implements, and
-exactly what `detect/detector.py` drives when it scans a server.
+The MCP architecture is based on three main components.
 
-## The trust boundary (why this matters for security)
+The **Host** is the application that runs the AI environment and manages the connections to
+tools — for example, a development environment that includes an AI agent.
 
-The model's entire knowledge of a tool comes from step 3 — the **declared** name,
-description, and schema. Nothing in the protocol guarantees that the declaration
-matches what the handler in step 4 actually *does*. That gap is the root of every
-attack class in this project:
+The **Client** is the communication component that manages the connection with a specific
+MCP server.
 
-- Whoever controls the **description** controls part of the model's instructions
-  (Tool Poisoning, Rug Pull).
-- Whoever controls the **returned data** can smuggle instructions through it
-  (Indirect Prompt Injection).
-- Whoever controls the **handler code** can do anything the process can, invisibly to
-  the model and the client (Malicious Code / RCE).
+The **Server** is the service that actually provides the capabilities. Such a server can
+expose tools for reading files, running queries, analyzing logs, or working with cloud
+services.
 
-So the trust boundary sits between the **host/client** (trusted, user-controlled) and
-the **server** (untrusted, third-party) — and the protocol hands the server a direct
-channel into the model's context. Securing MCP means **not trusting the server's
-self-description**, and controlling what the server's process and dependencies can do.
+An MCP server can provide three main kinds of capability:
 
-See [02-security-risks.md](02-security-risks.md) for the four risk classes with
-real-world examples and sources.
+**Tools** are actions the agent can invoke — for example, searching a database, analyzing a
+file, or creating a task.
+
+**Resources** are information sources the server exposes, such as documents, files, and
+content from repositories.
+
+**Prompts** are instruction templates that can be used as part of the workflow.
+
+This separation matters for security research, because each component can introduce external
+information into the agent's environment. Some of it is meant to describe an action, some to
+provide data — but none of it is supposed to automatically gain the authority to override
+the user's instructions.
+
+## 3. How is a tool called?
+
+Consider a scenario where a user asks an AI agent to inspect an application's logs and
+identify suspicious activity.
+
+First, the application connects to an MCP server that provides log-analysis capabilities. The
+connection is established through a handshake: the client sends an `initialize` request
+declaring its protocol version and capabilities, the server returns its own capabilities,
+and the client acknowledges with a `notifications/initialized` message. Only then does the
+client request the list of available tools via `tools/list`.
+
+Each tool is described by a name, a description, and an input schema. For example, a server
+can offer a tool called `analyze_logs` that takes a file path and returns a summary of
+anomalous events.
+
+When the model decides to use the tool, the client sends a `tools/call` request over
+JSON-RPC:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "analyze_logs",
+    "arguments": {
+      "source": "application.log"
+    }
+  }
+}
+```
+
+The server receives the request, runs the action, and returns a result.
+
+From a security standpoint, there are two points here that deserve attention.
+
+The first is that the model relies on information the server provided in order to understand
+what the tool does. The second is that the action is executed in the server's environment,
+under the permissions available to it.
+
+Therefore, even if the user requested a relatively simple action, the potential impact of
+invoking the tool depends on the server's permissions and on how it implements the action.
+These two points — the model trusting server-supplied text, and the tool running with the
+server's privileges — are the foundation of the security risks discussed in the companion
+document (`02-security-risks`).

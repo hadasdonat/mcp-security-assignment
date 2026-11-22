@@ -1,0 +1,334 @@
+# Part 2 – Analyzing Permissions and Cloud Access Paths
+
+**Security Research Analyst – Home Assignment | Part 2**
+
+## Introduction
+
+In this part we are asked to analyze the permissions of MCP servers in a cloud environment,
+understand which data stores each server can reach, and find a way to reduce exposure to
+sensitive data.
+
+The key point is that an MCP server is not necessarily limited to the direct permissions of
+the identity it runs under. In a cloud environment, one identity can sometimes assume another
+identity and obtain its permissions. Therefore, to understand a server's true access, we must
+also examine the chain of permissions it can traverse.
+
+In my view, the most convenient way to solve the problem is to represent the permissions as a
+directed graph. This lets us use well-known algorithms to answer the three questions: where a
+server can reach, how to identify exposed servers in a large environment, and which permissions
+should be removed to block access to sensitive data.
+
+## Data representation
+
+The input consists of four lists:
+
+| List | Meaning |
+|------|---------|
+| `servers(server, identity)` | the identity each MCP server runs under |
+| `assumes(identity_a, identity_b)` | identity A can assume identity B |
+| `reads(identity, store)` | an identity has read permission to a data store |
+| `sensitive(store)` | a store that contains sensitive data |
+
+We represent every identity and every data store as a node in the graph. An `assumes`
+relationship is a directed edge between two identities, and a `reads` relationship is a
+directed edge from an identity to a data store.
+
+The edge direction matters: if A can assume B, it does not mean B can assume A.
+
+**Unified notation (for all questions):**
+- **I** – number of identities
+- **M** – number of data stores
+- **A** – number of `assumes` relationships
+- **R** – number of `reads` relationships
+- **S** – number of MCP servers
+
+---
+
+## Question 1 – Which data stores can a single MCP server reach?
+
+### Approach
+
+In the first question we need to find all the data stores a given server can read, even if
+access to them passes through several identities. In addition, we must return the shortest
+access chain to each store.
+
+I chose to use BFS (Breadth First Search), because the graph is unweighted and we are looking
+for paths with the smallest number of edges.
+
+The search starts from the identity the server runs under. Each time we reach a new identity,
+we check two things: which stores it can read, and which additional identities it can assume.
+
+To handle cycles in the graph, we keep a `visited` set of identities we have already visited.
+We also keep each identity's predecessor node, so we can reconstruct the access chain when the
+search ends.
+
+### Pseudocode
+
+```
+start = servers[server]
+queue = [start]
+visited = {start}
+parent[start] = None
+results = {}
+
+while queue is not empty:
+    identity = queue.pop_front()
+    for store in reads[identity]:
+        if store not in results:
+            results[store] = identity
+    for next_identity in assumes[identity]:
+        if next_identity not in visited:
+            visited.add(next_identity)
+            parent[next_identity] = identity
+            queue.push_back(next_identity)
+
+for store in results:
+    reconstruct_path(parent, results[store])
+    append(store)
+```
+
+### Why the solution is correct
+
+BFS traverses every identity reachable from the starting identity. Therefore, if a permission
+chain exists that lets the server reach a given store, the search will reach the identity that
+holds the read permission to it.
+
+Because BFS advances by distance from the source, the first time we reach a given identity is
+via the shortest path to it. The same principle holds for data stores: when we first discover
+a store through some identity, we have found the shortest access chain to it.
+
+Storing `parent` lets us reconstruct the path without keeping all the chains during the search.
+
+### Complexity
+
+Each identity is scanned at most once, and each edge is examined at most once. Therefore the
+run time, including building the data structures, is:
+
+**O(I + M + A + R)**
+
+Memory complexity is of the same order (the graph, the visited set, and the path pointers). If
+all the chains must be printed explicitly, we add the time required to write out the paths
+themselves.
+
+---
+
+## Question 2 – How do we find all servers that can reach sensitive data in a large environment?
+
+### The challenge
+
+Now the environment is much larger: 5,000 MCP servers, one million identities, and 10 million
+permission and read relationships.
+
+The goal is to find all servers that can reach a sensitive data store, and to return for each
+of them the shortest access chain.
+
+We could run the Question 1 solution separately for each server, but that would make us scan
+shared regions of the graph again and again. Instead, we can reverse the direction of the
+search.
+
+### Approach
+
+I chose to use Reverse Multi-Source BFS.
+
+The idea is that instead of starting from each server and checking whether it can reach a
+sensitive store, we start from all the sensitive stores and search backward for the identities
+that can reach them. To do this we reverse the direction of every edge in the graph. For
+example, if the original graph has an edge `A → B`, the reversed graph has `B → A`.
+
+We enqueue all the sensitive stores together and run a single BFS. This lets us compute, for
+every identity, the shortest distance to some sensitive store, without performing a separate
+search per server.
+
+At the end, we go over the list of MCP servers and check whether each server's base identity
+was discovered in the search. If so, an access chain to sensitive data exists from it.
+
+### Pseudocode
+
+```
+reverse_graph = reverse(assumes, reads)
+queue = all_sensitive_stores
+for store in all_sensitive_stores:
+    visited.add(store)
+    distance[store] = 0
+
+while queue is not empty:
+    current = queue.pop_front()
+    for previous in reverse_graph[current]:
+        if previous not in visited:
+            visited.add(previous)
+            distance[previous] = distance[current] + 1
+            next_node[previous] = current
+            queue.push_back(previous)
+
+for server in servers:
+    identity = servers[server]
+    if identity in visited:
+        report(server, reconstruct_path(next_node, identity))
+```
+
+### Why the solution is correct
+
+If the original graph contains a path from a given identity to a sensitive store, then the
+reversed graph contains a path from that store to the identity. Reversing the edges does not
+change the number of edges on the path, only the direction of travel.
+
+Therefore, a search that starts from the sensitive stores in the reversed graph finds exactly
+all the identities that can reach them in the original graph. Because all the sensitive stores
+are enqueued at the start of the search, BFS computes the shortest distance from every identity
+to some sensitive store. Using `next_node`, the chain can be reconstructed in the original
+direction, from the server's identity to the sensitive store.
+
+### Complexity
+
+The graph has (I + M) nodes and (A + R) edges. Building the reversed graph requires a pass
+over all edges; BFS then visits every node and every edge at most once; and at the end an
+additional pass over the server list is required. Therefore:
+
+**O(I + M + A + R + S)**
+
+Memory complexity is of the same order (not including the cost of printing all the paths
+explicitly).
+
+### The advantage of the solution
+
+The main advantage is that we perform a single search for the entire system, instead of up to
+5,000 separate searches. This is especially significant in a cloud environment where many
+identities share the same permission paths.
+
+It is worth noting that the algorithm returns, for each server, the shortest path to **some**
+sensitive store (the nearest one), as required by the question. If we needed to find a path to
+each sensitive store separately, the solution would need to be extended.
+
+---
+
+## Question 3 – Which permissions must be removed to block access to sensitive data?
+
+### Understanding the problem
+
+In the final question we need to find the minimum number of `assumes` relationships to remove,
+so that no MCP server can reach any sensitive store.
+
+There is an important constraint here: we may remove only `assumes` relationships, not `reads`
+permissions. In other words, we are not just looking for a way to cut off access, but for the
+way that does so with the smallest number of changes.
+
+### Approach
+
+The problem fits Minimum Cut, which can be solved using a Maximum Flow algorithm.
+
+The idea is to build a network in which each `assumes` relationship represents a removable
+permission, so we assign it a capacity of 1. In contrast, we assign `reads` relationships a
+very high capacity, so the algorithm does not choose to remove them.
+
+We also add two artificial nodes:
+- **Source**: a node connected to all the base identities of the MCP servers.
+- **Sink**: a node to which all the sensitive stores are connected.
+
+This turns the question into finding a minimum cut that separates all the servers from all the
+sensitive stores.
+
+### Choosing the capacities
+
+We assign each `assumes` relationship a capacity of 1. We assign each `reads` relationship, as
+well as the artificial edges, a capacity of:
+
+**INF = A + 1**
+
+This choice guarantees that any valid solution, which removes only `assumes` relationships, has
+a cost smaller than INF. In contrast, a cut that includes a relationship that must not be
+removed has a cost of at least INF.
+
+### Pseudocode
+
+```
+INF = number_of_assumes + 1
+
+for (a, b) in assumes:
+    add_edge(a, b, capacity=1)
+for (identity, store) in reads:
+    add_edge(identity, store, capacity=INF)
+for server in servers:
+    add_edge(SOURCE, servers[server], capacity=INF)
+for store in sensitive:
+    add_edge(store, SINK, capacity=INF)
+
+max_flow_value = max_flow(SOURCE, SINK)
+if max_flow_value >= INF:
+    return "No valid solution"
+
+reachable = residual_bfs(SOURCE)
+removed_permissions = []
+for (a, b) in assumes:
+    if a in reachable and b not in reachable:
+        removed_permissions.append((a, b))
+return removed_permissions
+```
+
+### Why the solution is correct
+
+To prevent all MCP servers from reaching the sensitive stores, we must cut all the paths that
+lead from the set of servers to the set of stores. That is exactly the role of a cut in a
+graph.
+
+Because each `assumes` relationship has a capacity of 1, the cost of a cut made up only of such
+relationships equals the number of permissions removed. The `reads` relationships and the
+artificial edges receive a capacity higher than the total number of all `assumes` relationships
+combined, so if a valid solution exists, the minimum cut will not include relationships that
+must not be removed.
+
+By the Max-Flow Min-Cut theorem, the value of the maximum flow equals the capacity of the
+minimum cut. Therefore, after computing the flow, we can find in the residual graph the edges
+that cross from the nodes still reachable from the source to the nodes that are not reachable.
+The `assumes` relationships that cross the cut are exactly the permissions that must be removed,
+and because this is the minimum cut, their number is also the smallest possible.
+
+### When is there no solution?
+
+There can be a case where an MCP server holds a direct read permission to a sensitive store,
+without going through any `assumes` relationship. In such a case, removing `assumes`
+relationships cannot block the access. If the value of the minimum cut is greater than or equal
+to INF, it means there is no valid solution within the constraints of the question.
+
+### Complexity
+
+Let **N** be the number of nodes in the new network (including Source and Sink, i.e.
+N = I + M + 2) and **F** the number of edges in it (F = A + R + S + number of sensitive stores).
+
+- Building the network: **O(N + F)**
+- Computing the flow with Dinic: in the general case **O(N² · F)**. Here, because the `assumes`
+  edges have unit capacity, a tighter bound of **O(F · √N)** is obtained.
+- Finding the reachable nodes in the residual graph and extracting the permissions to remove:
+  **O(N + F)**
+
+Total memory complexity: **O(N + F)**
+
+### Significance for cloud security
+
+The solution makes it possible to find a set of permissions whose removal cuts off all access
+paths to sensitive data, while making the minimum number of changes.
+
+That said, a minimum number of permissions is not necessarily the same as minimum operational
+impact. In a real environment, removing one permission may affect a central service, while
+removing several other permissions may be less significant. Therefore, in a production system I
+would use the result as the basis for a recommendation, but also check the impact on services
+before making the changes.
+
+---
+
+## Summary
+
+The three questions address different stages of the same security problem.
+
+In the first question I used BFS to understand the access scope of a single MCP server and find
+the shortest chain to each store. In the second question I reversed the search direction and
+used Reverse Multi-Source BFS to efficiently identify all the servers that can reach sensitive
+data, without performing a separate search per server. In the third question I used Minimum Cut
+to find the smallest set of `assumes` permissions whose removal blocks all access paths to
+sensitive stores.
+
+From a cloud security standpoint, the three solutions complement one another: the first maps the
+permissions, the second identifies exposures in a large environment, and the third computes how
+to reduce exposure optimally in terms of the number of permissions removed.
+
+This approach demonstrates how graph algorithms can be used to move from a raw permission list
+to a practical understanding of access paths and risks in a cloud environment.

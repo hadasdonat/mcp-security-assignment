@@ -21,24 +21,38 @@ Each signal below says **what it catches**, **where the information comes from**
 
 ## What *this* detector actually implements (honest scope)
 
-`detector.py` implements the **static** signals only — the ones readable without
-host or cloud telemetry:
+`detector.py` implements the signals readable without external (cloud/registry)
+telemetry:
 
-- **(P) Protocol metadata:** instructions-in-description, secret references, hidden
-  markup, invisible Unicode, oversized descriptions, and **definition drift** (it
-  calls `tools/list` twice in one session and diffs each tool's description).
-- **(C) Code:** source-level sinks — command execution (incl. `subprocess.run([...])`
-  without `shell=True`), secret reads, network exfiltration, and obfuscation.
+- **(P) Protocol metadata:** instructions-in-description, secret references (scored
+  **MED/contextual** so a legit secrets tool is not branded malicious), hidden markup,
+  invisible Unicode, oversized descriptions, and **definition drift** (it calls
+  `tools/list` twice in one session and diffs each tool's description).
+- **(C) Code:** an **AST** scan that flags dangerous *calls* — command execution
+  (`os.system`, `subprocess.run/Popen/...` incl. the list form without `shell=True`,
+  `eval`/`exec`), network exfiltration, and reads of secret paths — and separately
+  flags secret paths that merely appear in string literals (MED). Parsing the AST
+  instead of grepping text avoids mistaking a path inside a description string for
+  real secret-reading code.
+- **(H) Host side-effects (partial, opt-in `--behavior`):** it *runs* each tool once
+  and diffs the server directory, catching a benign-looking tool that writes an
+  undeclared file (e.g. an exfiltration log). This is the one *runtime* signal here —
+  a toy stand-in for what eBPF/syscall sensors do at scale.
 
-It does **not** implement the signals that need runtime or external data:
+Verdict logic reflects false-alarm discipline: **MALICIOUS** only if a HIGH signal
+fires (prompt injection, definition drift, a dangerous code call, or an undeclared
+side-effect); **SUSPICIOUS** if only contextual (MED/LOW) signals fire; else **CLEAN**.
 
-- **(H) Host processes & network** — would require sandboxed execution + syscall/网络
-  network tracing (e.g. strace/eBPF, a network monitor) to watch what the server *does*.
-- **(A) Cloud APIs** — would require querying a package registry for publisher
-  reputation/provenance and reading org audit logs.
+It does **not** implement the signals that need deeper runtime or external data:
 
-This is the core limitation: a purely static scan reads what the server *says* and
-what its source *contains*, but a determined attacker can keep the description clean
-and the malicious behaviour out of any source the scanner sees (runtime-loaded or in
-a dependency). Catching that class needs behavioural (H) and provenance (A) signals,
-which are out of scope for a self-contained, standard-library tool.
+- **(H) full process & network telemetry** — process spawns and outbound sockets would
+  need syscall/network tracing (strace/eBPF, a network monitor), not just a filesystem
+  diff. The `--behavior` check sees file writes only.
+- **(A) Cloud APIs** — publisher reputation/provenance from a package registry, and org
+  audit logs, are out of scope for a self-contained, standard-library tool.
+
+Core limitation: even with the AST and the side-effect check, a determined attacker can
+keep the description clean and push malicious behaviour behind conditions the scan never
+triggers (runtime-loaded code, a compromised dependency, logic gated on time/user, or
+exfiltration over a socket rather than a file). Closing that gap needs full behavioural
+(H) and provenance (A) telemetry.
